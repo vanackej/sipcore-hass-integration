@@ -26,6 +26,11 @@ export enum AUDIO_DEVICE_KIND {
     OUTPUT = "audiooutput",
 }
 
+/** Delay before retry number `attempt`, in ms: 5 s, doubled each time, up to `max` */
+function retryDelay(attempt: number, max: number = 60000): number {
+    return Math.min(5000 * 2 ** attempt, max);
+}
+
 /** Mapping of a Home Assistant username to a SIP user */
 export interface User {
     ha_username: string;
@@ -124,6 +129,10 @@ export class SIPCore {
 
     /** Whether the caller of the current incoming call offers video */
     private incomingVideoOffered: boolean = false;
+
+    private startState: "stopped" | "starting" | "started" = "stopped";
+    private startAttempts: number = 0;
+    private startRetryTimeout: ReturnType<typeof setTimeout> | null = null;
 
     private wssUrl!: string;
     /**
@@ -391,13 +400,14 @@ export class SIPCore {
     private setupVisibilityRecovery() {
         document.addEventListener("visibilitychange", () => {
             if (document.visibilityState !== "visible") return;
+            this.retryStart();
             if (this.visibilityRecoveryTimeout != null) {
                 clearTimeout(this.visibilityRecoveryTimeout);
             }
             this.visibilityRecoveryTimeout = setTimeout(async () => {
                 this.visibilityRecoveryTimeout = null;
                 if (document.visibilityState !== "visible") return;
-                if (!this.user || this.registered) return;
+                if (this.startState !== "started" || !this.user || this.registered) return;
                 if (this.callState !== CALLSTATE.IDLE) return; // never interrupt an active call
                 console.warn("SIP Core: still unregistered after becoming visible again, reconnecting...");
                 // Refresh the ingress session first because it expires while the tab is suspended
@@ -425,27 +435,69 @@ export class SIPCore {
     }
 
     async init() {
-        this.config = await this.fetchConfig(this.hass);
-        window.addEventListener("location-changed", async () => {
-            console.debug("View changed, refresh config...");
-            let new_config = await this.fetchConfig(this.hass);
-            if (JSON.stringify(new_config) !== JSON.stringify(this.config)) {
-                console.info("Configuration changed, reloading SIP Core...");
-                this.ua?.stop();
-                this.config = new_config;
-                await this.connect();
-                this.triggerUpdate();
-            }
-        });
-        await this.connect();
+        window.addEventListener("location-changed", () => this.refreshConfig());
         this.setupVisibilityRecovery();
-        this.triggerUpdate();
+        // Home Assistant or the network being back is the best moment to retry
+        window.addEventListener("online", () => this.retryStart());
+        this.hass.connection?.addEventListener("ready", () => this.retryStart());
 
         // autocall if set
-        const autocall_extension = new URLSearchParams(window.location.search).get("call");
-        if (autocall_extension) {
-            console.info(`Autocalling ${autocall_extension}...`);
-            this.startCall(autocall_extension);
+        if ((await this.start()) && this.ua) {
+            const autocall_extension = new URLSearchParams(window.location.search).get("call");
+            if (autocall_extension) {
+                console.info(`Autocalling ${autocall_extension}...`);
+                this.startCall(autocall_extension);
+            }
+        }
+    }
+
+    /**
+     * Loads the configuration and connects. Retries on its own when it fails,
+     * for example because the page was opened while Home Assistant was
+     * restarting or before the phone had network: without that, no call would
+     * ring until the page is reloaded.
+     */
+    private async start(): Promise<boolean> {
+        if (this.startState !== "stopped") return this.startState === "started";
+        this.startState = "starting";
+        if (this.startRetryTimeout !== null) {
+            clearTimeout(this.startRetryTimeout);
+            this.startRetryTimeout = null;
+        }
+        try {
+            this.config = await this.fetchConfig(this.hass);
+            await this.connect();
+            this.startState = "started";
+            this.startAttempts = 0;
+        } catch (error) {
+            this.startState = "stopped";
+            const delay = retryDelay(this.startAttempts++);
+            console.error(`Error starting SIP Core, retrying in ${delay / 1000} s:`, error);
+            this.startRetryTimeout = setTimeout(() => this.start(), delay);
+        }
+        this.triggerUpdate();
+        return this.startState === "started";
+    }
+
+    /** Retries right away if starting failed earlier */
+    private retryStart() {
+        if (this.startState === "stopped") this.start();
+    }
+
+    private async refreshConfig() {
+        if (this.startState !== "started") {
+            this.retryStart();
+            return;
+        }
+        console.debug("View changed, refresh config...");
+        const new_config = await this.fetchConfig(this.hass).catch(() => null);
+        if (new_config === null) return; // already logged, keep the current one
+        if (JSON.stringify(new_config) !== JSON.stringify(this.config)) {
+            console.info("Configuration changed, reloading SIP Core...");
+            this.ua?.stop();
+            this.ua = undefined;
+            this.startState = "stopped";
+            await this.start();
         }
     }
 
@@ -577,7 +629,7 @@ export class SIPCore {
 
     async startCall(extension: string) {
         if (!this.ua) {
-            console.warn(`No SIP user configured, cannot call ${extension}.`);
+            console.warn(`Not connected, cannot call ${extension}.`);
             return;
         }
         if (this.RTCSession !== null) {
