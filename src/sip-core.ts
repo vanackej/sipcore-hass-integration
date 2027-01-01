@@ -126,6 +126,13 @@ export class SIPCore {
     private incomingVideoOffered: boolean = false;
 
     private wssUrl!: string;
+    /**
+     * Stream of the microphone picked in the settings. JsSIP only stops the
+     * streams it opened itself, so this one has to be stopped here.
+     */
+    private micStream: MediaStream | undefined;
+    /** Whether a call is being started or answered, to ignore a second tap */
+    private preparingCall: boolean = false;
     private iceCandidateTimeout: ReturnType<typeof setTimeout> | null = null;
     private visibilityRecoveryTimeout: ReturnType<typeof setTimeout> | null = null;
     private ingressSession: string | null = null;
@@ -239,11 +246,11 @@ export class SIPCore {
     private async callOptions(videoOffered: boolean = true): Promise<CallOptions> {
         const sendVideo = this.config.sip_video && videoOffered && (await this.isCameraAvailable());
 
-        let micStream: MediaStream | undefined = undefined;
+        this.releaseMicrophone();
         if (this.AudioInputId !== null) {
             console.debug(`Using audio input device: ${this.AudioInputId}`);
             try {
-                micStream = await navigator.mediaDevices.getUserMedia({
+                this.micStream = await navigator.mediaDevices.getUserMedia({
                     audio: {
                         deviceId: { exact: this.AudioInputId },
                     },
@@ -251,7 +258,6 @@ export class SIPCore {
                 });
             } catch (err) {
                 console.error(`Error getting audio input: ${err}`);
-                micStream = undefined;
             }
         }
 
@@ -275,11 +281,16 @@ export class SIPCore {
                 audio: true,
                 video: sendVideo,
             },
-            mediaStream: micStream,
+            mediaStream: this.micStream,
             rtcOfferConstraints: rtcOfferAnswerConstraints,
             rtcAnswerConstraints: rtcOfferAnswerConstraints,
             pcConfig: this.config.ice_config,
         };
+    }
+
+    private releaseMicrophone() {
+        this.micStream?.getTracks().forEach((track) => track.stop());
+        this.micStream = undefined;
     }
 
     get callState(): CALLSTATE {
@@ -542,7 +553,20 @@ export class SIPCore {
             console.warn("Not in incoming call state. Cannot answer.");
             return;
         }
-        this.RTCSession?.answer(await this.callOptions(this.incomingVideoOffered));
+        if (this.preparingCall) return;
+        this.preparingCall = true;
+        try {
+            const session = this.RTCSession;
+            const options = await this.callOptions(this.incomingVideoOffered);
+            // The caller may have hung up while the microphone was being opened
+            if (!session || session !== this.RTCSession) {
+                this.releaseMicrophone();
+                return;
+            }
+            session.answer(options);
+        } finally {
+            this.preparingCall = false;
+        }
         this.triggerUpdate();
     }
 
@@ -556,7 +580,21 @@ export class SIPCore {
             console.warn(`No SIP user configured, cannot call ${extension}.`);
             return;
         }
-        this.ua.call(extension, await this.callOptions());
+        if (this.RTCSession !== null) {
+            console.warn(`Already in a call, cannot call ${extension}.`);
+            return;
+        }
+        if (this.preparingCall) return;
+        this.preparingCall = true;
+        try {
+            const options = await this.callOptions();
+            this.ua.call(extension, options);
+        } catch (error) {
+            this.releaseMicrophone();
+            throw error;
+        } finally {
+            this.preparingCall = false;
+        }
     }
 
     /** Dispatches a `sipcore-update` event */
@@ -624,6 +662,7 @@ export class SIPCore {
                 this.RTCSession = null;
                 this.remoteVideoStream = null;
                 this.remoteAudioStream = null;
+                this.releaseMicrophone();
                 this.stopCallTimer();
                 this.stopOutgoingTone();
                 this.stopIncomingRingtone();
@@ -635,6 +674,7 @@ export class SIPCore {
                 this.RTCSession = null;
                 this.remoteVideoStream = null;
                 this.remoteAudioStream = null;
+                this.releaseMicrophone();
                 this.stopCallTimer();
                 this.stopOutgoingTone();
                 this.stopIncomingRingtone();
