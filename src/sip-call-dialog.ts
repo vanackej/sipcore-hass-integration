@@ -707,7 +707,7 @@ class SIPCallDialog extends LitElement {
                             @closed="${(event: { stopPropagation: () => any }) => event.stopPropagation()}">
                         </ha-select>
                         <ha-settings-row>
-                            <span slot="headline">${localize(this.hass, "logged_in_as", { username: sipCore.user.ha_username })} <span style="color: gray;">(${sipCore.user.extension})</span></span>
+                            <span slot="headline">${localize(this.hass, "logged_in_as", { username: sipCore.user?.ha_username ?? "-" })} <span style="color: gray;">(${sipCore.user?.extension ?? "-"})</span></span>
                             <span slot="description">${localize(this.hass, "logged_in_as_description")}</span>
                         </ha-settings-row>
                         <ha-settings-row>

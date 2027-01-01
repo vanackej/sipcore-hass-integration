@@ -104,7 +104,7 @@ export class SIPCore {
      * The JSSIP User Agent instance
      * @see {@link https://jssip.net/documentation/3.1.x/api/ua/}
      */
-    public ua!: UA;
+    public ua: UA | undefined;
 
     /**
      * The current RTC session, if available
@@ -113,7 +113,8 @@ export class SIPCore {
     public RTCSession: RTCSession | null = null;
 
     public version: string = version;
-    public user!: User;
+    /** The SIP account of the logged-in user. `undefined` if they have none */
+    public user: User | undefined;
     public config!: SIPCoreConfig;
 
     private heartBeatHandle: ReturnType<typeof setInterval> | null = null;
@@ -189,7 +190,7 @@ export class SIPCore {
     }
 
     get registered(): boolean {
-        return this.ua.isRegistered();
+        return this.ua?.isRegistered() ?? false;
     }
 
     private async fetchWSSUrl(): Promise<string> {
@@ -385,15 +386,15 @@ export class SIPCore {
             this.visibilityRecoveryTimeout = setTimeout(async () => {
                 this.visibilityRecoveryTimeout = null;
                 if (document.visibilityState !== "visible") return;
-                if (this.registered) return;
+                if (!this.user || this.registered) return;
                 if (this.callState !== CALLSTATE.IDLE) return; // never interrupt an active call
                 console.warn("SIP Core: still unregistered after becoming visible again, reconnecting...");
                 // Refresh the ingress session first because it expires while the tab is suspended
                 await this.ensureHassioSession().catch((error) => {
                     console.error("SIP Core: failed to refresh ingress session:", error);
                 });
-                this.ua.stop();
-                this.ua = this.setupUA();
+                this.ua?.stop();
+                this.ua = this.setupUA(this.user);
                 this.ua.start();
             }, 4000);
         });
@@ -419,32 +420,14 @@ export class SIPCore {
             let new_config = await this.fetchConfig(this.hass);
             if (JSON.stringify(new_config) !== JSON.stringify(this.config)) {
                 console.info("Configuration changed, reloading SIP Core...");
-                this.ua.stop();
+                this.ua?.stop();
                 this.config = new_config;
-                await this.setupUser();
-                this.wssUrl = await this.fetchWSSUrl();
-                console.debug(`Connecting to ${this.wssUrl}...`);
-                this.ua.start();
+                await this.connect();
                 this.triggerUpdate();
             }
         });
-        this.wssUrl = await this.fetchWSSUrl();
-        // A direct WSS endpoint does not use Supervisor ingress.  Avoid
-        // requesting an ingress session in that case: non-admin kiosk users
-        // are rightly denied the Supervisor API, and that denial used to
-        // prevent the SIP user agent from starting at all.
-        if (!this.config.custom_wss_url && (await this.createHassioSession())) {
-            this.startIngressKeepAlive();
-        }
-        await this.setupAudio();
-        await this.setupUser();
-
-        console.debug(`Connecting to ${this.wssUrl}...`);
-        this.ua.start();
+        await this.connect();
         this.setupVisibilityRecovery();
-        if (this.config.popup_config !== null) {
-            this.setupPopup();
-        }
         this.triggerUpdate();
 
         // autocall if set
@@ -455,26 +438,53 @@ export class SIPCore {
         }
     }
 
-    private async setupUser(): Promise<void> {
+    /** Connects the SIP account of the logged-in user, if they have one */
+    private async connect(): Promise<void> {
+        this.user = this.findUser();
+        if (!this.user) {
+            console.info(`No SIP user configured for Home Assistant user ${this.hass.user.name}, not connecting.`);
+            this.ua = undefined;
+            return;
+        }
+        console.debug(`Selected user: ${this.user.ha_username} (${this.user.extension})`);
+
+        if (!this.incomingAudio) {
+            await this.setupAudio();
+        }
+        this.wssUrl = await this.fetchWSSUrl();
+        // A direct WSS endpoint does not use Supervisor ingress.  Avoid
+        // requesting an ingress session in that case: non-admin kiosk users
+        // are rightly denied the Supervisor API, and that denial used to
+        // prevent the SIP user agent from starting at all.
+        if (!this.config.custom_wss_url && (await this.createHassioSession())) {
+            this.startIngressKeepAlive();
+        }
+
+        console.debug(`Connecting to ${this.wssUrl}...`);
+        this.ua = this.setupUA(this.user);
+        this.ua.start();
+        if (this.config.popup_config !== null) {
+            this.setupPopup();
+        }
+    }
+
+    private findUser(): User | undefined {
         const currentUserId = this.hass.user.id;
         const currentUserName = this.hass.user.name;
 
         // 1. Check exact match by User ID
-        let matchedUser = this.config.users.find((user) => user.ha_username === currentUserId);
+        let matchedUser = this.config.users?.find((user) => user.ha_username === currentUserId);
 
         // 2. Check match by User Name (if no ID match)
         if (!matchedUser) {
-            matchedUser = this.config.users.find((user) => user.ha_username === currentUserName);
+            matchedUser = this.config.users?.find((user) => user.ha_username === currentUserName);
         }
 
-        if (matchedUser) {
-            this.user = matchedUser;
-        } else {
+        if (!matchedUser && this.config.backup_user) {
             console.warn(`No matching SIP user found for Home Assistant user: ${currentUserName} (${currentUserId}). Using backup user.`);
-            this.user = this.config.backup_user;
+            return this.config.backup_user;
         }
-        console.debug(`Selected user: ${this.user.ha_username} (${this.user.extension})`);
-        this.ua = this.setupUA();
+        return matchedUser;
     }
 
     private async fetchConfig(hass: any): Promise<SIPCoreConfig> {
@@ -542,6 +552,10 @@ export class SIPCore {
     }
 
     async startCall(extension: string) {
+        if (!this.ua) {
+            console.warn(`No SIP user configured, cannot call ${extension}.`);
+            return;
+        }
         this.ua.call(extension, await this.callOptions());
     }
 
@@ -550,14 +564,14 @@ export class SIPCore {
         window.dispatchEvent(new Event("sipcore-update"));
     }
 
-    private setupUA(): UA {
+    private setupUA(user: User): UA {
         const socket = new WebSocketInterface(this.wssUrl);
         const ua = new UA({
             sockets: [socket],
-            uri: `${this.user.extension}@${this.config.pbx_server || window.location.host}`,
-            authorization_user: this.user.extension,
-            display_name: this.user.display_name || this.user.ha_username,
-            password: this.user.password,
+            uri: `${user.extension}@${this.config.pbx_server || window.location.host}`,
+            authorization_user: user.extension,
+            display_name: user.display_name || user.ha_username,
+            password: user.password,
             register: true,
         });
 
@@ -590,7 +604,7 @@ export class SIPCore {
             if (e.cause === "Connection Error") {
                 console.error("Connection error. Retrying...");
                 setTimeout(() => {
-                    this.ua.start();
+                    this.ua?.start();
                 }, 5000);
             }
         });
