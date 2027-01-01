@@ -110,14 +110,17 @@ class SIPContactsCard extends LitElement {
         `;
     }
 
+    // Kept as a single reference: removeEventListener ignores a new function.
+    private updateHandler = () => this.requestUpdate();
+
     connectedCallback() {
         super.connectedCallback();
-        window.addEventListener("sipcore-update", () => this.requestUpdate());
+        window.addEventListener("sipcore-update", this.updateHandler);
     }
 
     disconnectedCallback() {
         super.disconnectedCallback();
-        window.removeEventListener("sipcore-update", () => this.requestUpdate());
+        window.removeEventListener("sipcore-update", this.updateHandler);
     }
 
     render() {
