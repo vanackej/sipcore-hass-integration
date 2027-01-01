@@ -1,4 +1,4 @@
-import { UA, WebSocketInterface } from "jssip/lib/JsSIP";
+import { C as JsSIPConstants, UA, WebSocketInterface } from "jssip/lib/JsSIP";
 import { RTCSessionEvent, CallOptions } from "jssip/lib/UA";
 import { EndEvent, PeerConnectionEvent, IncomingEvent, IceCandidateEvent, RTCSession } from "jssip/lib/RTCSession";
 import pjson from "../package.json";
@@ -25,6 +25,9 @@ export enum AUDIO_DEVICE_KIND {
     INPUT = "audioinput",
     OUTPUT = "audiooutput",
 }
+
+/** How long the server has to answer before the connection is considered lost */
+const PROBE_TIMEOUT_MS = 5000;
 
 /** Delay before retry number `attempt`, in ms: 5 s, doubled each time, up to `max` */
 function retryDelay(attempt: number, max: number = 60000): number {
@@ -143,7 +146,8 @@ export class SIPCore {
     /** Whether a call is being started or answered, to ignore a second tap */
     private preparingCall: boolean = false;
     private iceCandidateTimeout: ReturnType<typeof setTimeout> | null = null;
-    private visibilityRecoveryTimeout: ReturnType<typeof setTimeout> | null = null;
+    private connectionCheck: Promise<void> | null = null;
+    private registerAttempts: number = 0;
     private ingressSession: string | null = null;
     /** Slug of the Asterisk add-on, used for the per-add-on ingress commands (HA 2026.12+) */
     private asteriskSlug: string | null = null;
@@ -386,39 +390,96 @@ export class SIPCore {
     }
 
     /**
-     * Browsers suspend a hidden tab's JS timers (including the UA's own
-     * heartbeat/registration-retry timers), which can leave the WebSocket
-     * silently dead by the time the tab becomes visible again - most
-     * noticeable on an always-on kiosk display whose screen turns off on a
-     * timer. Neither `registered`/`unregistered`/`registrationFailed` fire in
-     * that case, since nothing ever told the UA the transport failed. Watch
-     * for the page becoming visible again and, if the UA still isn't
-     * registered a few seconds later (and no call is in progress), restart
-     * it explicitly rather than leaving the client silently unreachable
-     * until something else notices.
+     * Checks the connection whenever it is likely to have been lost: the page
+     * becomes visible again (browsers suspend the timers and sockets of a
+     * hidden page), the device changes network, or Home Assistant is back.
      */
-    private setupVisibilityRecovery() {
+    private setupRecovery() {
+        const recover = () => {
+            if (this.startState === "stopped") this.start();
+            else this.checkConnection();
+        };
         document.addEventListener("visibilitychange", () => {
-            if (document.visibilityState !== "visible") return;
-            this.retryStart();
-            if (this.visibilityRecoveryTimeout != null) {
-                clearTimeout(this.visibilityRecoveryTimeout);
-            }
-            this.visibilityRecoveryTimeout = setTimeout(async () => {
-                this.visibilityRecoveryTimeout = null;
-                if (document.visibilityState !== "visible") return;
-                if (this.startState !== "started" || !this.user || this.registered) return;
-                if (this.callState !== CALLSTATE.IDLE) return; // never interrupt an active call
-                console.warn("SIP Core: still unregistered after becoming visible again, reconnecting...");
-                // Refresh the ingress session first because it expires while the tab is suspended
-                await this.ensureHassioSession().catch((error) => {
-                    console.error("SIP Core: failed to refresh ingress session:", error);
-                });
-                this.ua?.stop();
-                this.ua = this.setupUA(this.user);
-                this.ua.start();
-            }, 4000);
+            if (document.visibilityState === "visible") recover();
         });
+        window.addEventListener("online", recover);
+        (navigator as any).connection?.addEventListener?.("change", recover);
+        this.hass.connection?.addEventListener("ready", recover);
+    }
+
+    /** Makes sure calls can come in, and reconnects if they cannot */
+    private checkConnection(): Promise<void> {
+        this.connectionCheck ??= this.runConnectionCheck()
+            .catch((error) => console.error("SIP Core: connection check failed:", error))
+            .finally(() => {
+                this.connectionCheck = null;
+            });
+        return this.connectionCheck;
+    }
+
+    private async runConnectionCheck(): Promise<void> {
+        const ua = this.ua;
+        if (!ua || this.RTCSession !== null) return; // never interrupt an active call
+
+        if (ua.isRegistered()) {
+            // Only what was last known: a socket can be dead without a close
+            // event, for example after switching from Wi-Fi to mobile data.
+            if (await this.isServerAnswering(ua)) return;
+        } else {
+            // JsSIP reconnects on its own, give it a chance first
+            await new Promise((resolve) => setTimeout(resolve, 4000));
+            if (ua.isRegistered()) return;
+        }
+        if (ua !== this.ua || this.RTCSession !== null || this.preparingCall) return;
+
+        console.warn("SIP Core: connection lost, reconnecting...");
+        if (!this.config.custom_wss_url) {
+            // The ingress session expires while the page is suspended
+            await this.ensureHassioSession().catch((error) => {
+                console.error("SIP Core: failed to refresh ingress session:", error);
+            });
+        }
+        if (ua !== this.ua || this.RTCSession !== null || this.preparingCall || !this.user) return;
+        this.stopHeartbeat();
+        this.ua = this.setupUA(this.user);
+        ua.stop();
+        this.ua.start();
+        this.triggerUpdate();
+    }
+
+    /** Sends a SIP OPTIONS request. Any answer, even an error, proves the connection works */
+    private isServerAnswering(ua: UA): Promise<boolean> {
+        return new Promise((resolve) => {
+            const timeout = setTimeout(() => resolve(false), PROBE_TIMEOUT_MS);
+            const done = (answering: boolean) => {
+                clearTimeout(timeout);
+                resolve(answering);
+            };
+            try {
+                // Missing from JsSIP's type declarations
+                (ua as any).sendOptions((ua as any).configuration.uri.toString(), undefined, {
+                    eventHandlers: {
+                        succeeded: () => done(true),
+                        failed: (e: { response?: unknown }) => done(Boolean(e.response)),
+                    },
+                });
+            } catch (error) {
+                console.warn("SIP Core: could not check the connection:", error);
+                done(false);
+            }
+        });
+    }
+
+    private startHeartbeat() {
+        this.stopHeartbeat();
+        this.heartBeatHandle = setInterval(() => this.checkConnection(), this.heartBeatIntervalMs);
+    }
+
+    private stopHeartbeat() {
+        if (this.heartBeatHandle !== null) {
+            clearInterval(this.heartBeatHandle);
+            this.heartBeatHandle = null;
+        }
     }
 
     private startCallTimer() {
@@ -436,10 +497,7 @@ export class SIPCore {
 
     async init() {
         window.addEventListener("location-changed", () => this.refreshConfig());
-        this.setupVisibilityRecovery();
-        // Home Assistant or the network being back is the best moment to retry
-        window.addEventListener("online", () => this.retryStart());
-        this.hass.connection?.addEventListener("ready", () => this.retryStart());
+        this.setupRecovery();
 
         // autocall if set
         if ((await this.start()) && this.ua) {
@@ -479,16 +537,9 @@ export class SIPCore {
         return this.startState === "started";
     }
 
-    /** Retries right away if starting failed earlier */
-    private retryStart() {
-        if (this.startState === "stopped") this.start();
-    }
-
     private async refreshConfig() {
-        if (this.startState !== "started") {
-            this.retryStart();
-            return;
-        }
+        if (this.startState === "stopped") this.start();
+        if (this.startState !== "started") return;
         console.debug("View changed, refresh config...");
         const new_config = await this.fetchConfig(this.hass).catch(() => null);
         if (new_config === null) return; // already logged, keep the current one
@@ -665,37 +716,38 @@ export class SIPCore {
             register: true,
         });
 
-        ua.on("registered", (e) => {
-            console.info("Registered");
-            this.triggerUpdate();
+        // A UA that was replaced can still emit events while it closes
+        const isCurrent = () => ua === this.ua;
 
-            if (this.heartBeatHandle != null) {
-                clearInterval(this.heartBeatHandle);
-            }
-            this.heartBeatHandle = setInterval(() => {
-                console.debug("Sending heartbeat");
-                socket.send("\n\n");
-            }, this.heartBeatIntervalMs);
+        ua.on("registered", (e) => {
+            if (!isCurrent()) return;
+            console.info("Registered");
+            this.registerAttempts = 0;
+            this.startHeartbeat();
+            this.triggerUpdate();
         });
         ua.on("unregistered", (e) => {
+            if (!isCurrent()) return;
             console.warn("Unregistered");
+            this.stopHeartbeat();
             this.triggerUpdate();
-            if (this.heartBeatHandle != null) {
-                clearInterval(this.heartBeatHandle);
-            }
         });
         ua.on("registrationFailed", (e) => {
+            if (!isCurrent()) return;
             console.error("Registration failed:", e);
+            this.stopHeartbeat();
             this.triggerUpdate();
-            if (this.heartBeatHandle != null) {
-                clearInterval(this.heartBeatHandle);
-            }
 
-            if (e.cause === "Connection Error") {
-                console.error("Connection error. Retrying...");
+            // JsSIP only registers again when the socket reconnects, which it
+            // handles itself. In the other cases nothing would ever retry.
+            if (e.response) {
+                // Refused, possibly for good (wrong password): retry less and less
+                const delay = retryDelay(this.registerAttempts++, 300000);
                 setTimeout(() => {
-                    this.ua?.start();
-                }, 5000);
+                    if (isCurrent() && !ua.isRegistered()) ua.register();
+                }, delay);
+            } else if (e.cause === JsSIPConstants.causes.REQUEST_TIMEOUT) {
+                this.checkConnection();
             }
         });
         ua.on("newRTCSession", (e: RTCSessionEvent) => {
