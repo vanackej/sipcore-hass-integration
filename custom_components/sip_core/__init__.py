@@ -107,8 +107,8 @@ class SipCoreConfigView(HomeAssistantView):
             
             # Replicate frontend matching logic
             matched_user = None
-            users = sip_config.get("users", [])
-            
+            users = sip_config.get("users") or []
+
             # 1. Match by User ID
             for u in users:
                 if u.get("ha_username") == user.id:
@@ -122,15 +122,22 @@ class SipCoreConfigView(HomeAssistantView):
                         matched_user = u
                         break
 
+            # Use deepcopy to avoid mutating the shared state
+            config = copy.deepcopy(sip_config)
+
             # Apply overrides if found
             if matched_user and "overrides" in matched_user:
-                overrides = matched_user["overrides"]
-                # Use deepcopy to avoid mutating the shared state
-                config = copy.deepcopy(sip_config)
-                deep_update(config, overrides)
-                return self.json(config)
+                deep_update(config, matched_user["overrides"])
 
-            return self.json(sip_config)
+            # Each entry carries a SIP password, and any Home Assistant user can
+            # call this view: only send the account the caller registers with.
+            if matched_user:
+                config["users"] = [copy.deepcopy(matched_user)]
+                config.pop("backup_user", None)
+            else:
+                config["users"] = []
+
+            return self.json(config)
         except KeyError:
             return self.json({"error": "No configuration found"}, status_code=500)
 
