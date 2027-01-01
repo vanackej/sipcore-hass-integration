@@ -29,6 +29,9 @@ export enum AUDIO_DEVICE_KIND {
 /** How long the server has to answer before the connection is considered lost */
 const PROBE_TIMEOUT_MS = 5000;
 
+/** How long an autocall waits for the connection before giving up */
+const AUTOCALL_TIMEOUT_MS = 15000;
+
 /** Delay before retry number `attempt`, in ms: 5 s, doubled each time, up to `max` */
 function retryDelay(attempt: number, max: number = 60000): number {
     return Math.min(5000 * 2 ** attempt, max);
@@ -496,17 +499,51 @@ export class SIPCore {
     }
 
     async init() {
-        window.addEventListener("location-changed", () => this.refreshConfig());
+        window.addEventListener("location-changed", () => {
+            this.refreshConfig();
+            this.handleAutocall();
+        });
         this.setupRecovery();
 
-        // autocall if set
-        if ((await this.start()) && this.ua) {
-            const autocall_extension = new URLSearchParams(window.location.search).get("call");
-            if (autocall_extension) {
-                console.info(`Autocalling ${autocall_extension}...`);
-                this.startCall(autocall_extension);
-            }
+        await this.start();
+        this.handleAutocall();
+    }
+
+    /** Starts the call requested with `?call=<extension>` in the address, once */
+    private async handleAutocall() {
+        const url = new URL(window.location.href);
+        const extension = url.searchParams.get("call");
+        if (!extension) return;
+
+        // Otherwise reloading the page, or coming back to it, would call again
+        url.searchParams.delete("call");
+        window.history.replaceState(window.history.state, "", url);
+
+        // The link is often opened from a notification, on a phone that was
+        // asleep: the last known registration may not be worth anything.
+        await this.checkConnection();
+        if (!(await this.waitForRegistration(AUTOCALL_TIMEOUT_MS))) {
+            console.error(`Not registered, cannot autocall ${extension}.`);
+            return;
         }
+        console.info(`Autocalling ${extension}...`);
+        await this.startCall(extension);
+    }
+
+    private waitForRegistration(timeoutMs: number): Promise<boolean> {
+        if (this.registered) return Promise.resolve(true);
+        return new Promise((resolve) => {
+            const finish = () => {
+                clearTimeout(timeout);
+                window.removeEventListener("sipcore-update", onUpdate);
+                resolve(this.registered);
+            };
+            const onUpdate = () => {
+                if (this.registered) finish();
+            };
+            const timeout = setTimeout(finish, timeoutMs);
+            window.addEventListener("sipcore-update", onUpdate);
+        });
     }
 
     /**
